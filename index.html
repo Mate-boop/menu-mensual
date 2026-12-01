@@ -215,7 +215,14 @@
   .summary-stats strong { display: block; font-size: 1.25rem; color: var(--text); }
   .restbar { position: fixed; left: 12px; right: 12px; bottom: calc(var(--nav-h) + 8px + env(safe-area-inset-bottom, 0px)); z-index: 21; background: var(--text); color: var(--surface); border-radius: 16px; padding: 10px 12px; display: flex; align-items: center; gap: 8px; box-shadow: var(--shadow); max-width: 620px; margin: 0 auto; }
   .restbar[hidden] { display: none; }
-  .restbar .time { font-size: 1.4rem; font-weight: 800; font-variant-numeric: tabular-nums; flex: 1; }
+  .restbar .rest-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .restbar .time { font-size: 1.4rem; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .restbar .next { font-size: 0.8rem; opacity: 0.85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .restbar.done { background: var(--primary); color: #fff; animation: restPulse 0.9s ease-out 2; }
+  .restbar.done .time { font-size: 1.1rem; }
+  .restbar.done button { color: #fff; background: rgba(255, 255, 255, 0.2); }
+  @keyframes restPulse { 0% { transform: scale(1); } 40% { transform: scale(1.03); } 100% { transform: scale(1); } }
+  @media (prefers-reduced-motion: reduce) { .restbar.done { animation: none; } }
   .restbar button { min-height: 40px; border-radius: 10px; border: none; padding: 6px 10px; font-weight: 750; background: color-mix(in srgb, var(--surface) 18%, transparent); color: var(--surface); cursor: pointer; }
   body.has-rest { padding-bottom: calc(var(--nav-h) + 90px + env(safe-area-inset-bottom, 0px)); }
   .ex-thumb { position: relative; flex: 0 0 64px; width: 64px; height: 64px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border); background: #fff; padding: 0; cursor: pointer; }
@@ -3168,50 +3175,99 @@ function notifyRestEnd() {
     else new Notification("⏱️ Descanso terminado", opts);
   } catch (e) { /* sin notificaciones */ }
 }
+// Descanso: se guarda la hora de fin (no un contador), así sobrevive a recargas, a cerrar la app y al segundo plano.
+const REST_KEY = "menu-mensual-rest";
+let restDone = false, restDate = null; // restDone: terminado y el aviso sigue a la vista hasta que lo cierres
+function saveRest() {
+  try {
+    if (restEnd || restDone) localStorage.setItem(REST_KEY, JSON.stringify({ end: restEnd || Date.now(), done: restDone, date: restDate }));
+    else localStorage.removeItem(REST_KEY);
+  } catch (e) { /* sin almacenamiento: el descanso solo dura mientras la app esté abierta */ }
+}
+// Primera serie sin marcar de la sesión: lo que toca después del descanso
+function nextUp() {
+  const d = restDate || trainDate || today, log = trainLog(d, false), r = routineFor(d);
+  if (!r || !ROUTINES[r]) return null;
+  for (const e of exercisesOf(r, log)) {
+    if (e.check) continue;
+    const saved = (log && log.ex[e.id]) || [];
+    const n = (log && log.cnt[e.id]) || Math.max(e.sets, saved.length);
+    for (let i = 0; i < n; i++) if (!(saved[i] && saved[i].done)) return { id: e.id, name: e.name.split(" (")[0], set: i + 1, of: n };
+  }
+  return null;
+}
 function startRest(sec) {
-  if (!sec) return;
+  restDone = false;
+  restDate = trainDate;
+  clearInterval(restTimer);
+  if (!sec) { restEnd = 0; saveRest(); tickRest(); return; } // superserie: sin descanso
   unlockAudio();
   askNotify();
   restEnd = Date.now() + sec * 1000;
-  clearInterval(restTimer);
+  saveRest();
   restTimer = setInterval(tickRest, 500);
   tickRest();
 }
 function tickRest() {
   const bar = document.getElementById("restBar");
-  const left = Math.ceil((restEnd - Date.now()) / 1000);
-  if (left <= 0) {
+  if (restEnd && restEnd <= Date.now()) {
     clearInterval(restTimer);
-    if (restEnd) {
-      try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) { /* sin vibración */ }
-      bell();
-      notifyRestEnd();
-      toast("⏱️ Descanso terminado: a por la siguiente serie");
-    }
     restEnd = 0;
-    bar.hidden = true;
-    document.body.classList.remove("has-rest");
-    return;
+    restDone = true;
+    saveRest();
+    try { navigator.vibrate && navigator.vibrate([200, 100, 200]); } catch (e) { /* sin vibración */ }
+    bell();
+    if (document.visibilityState !== "visible") notifyRestEnd(); // con la app a la vista basta el aviso de la barra
   }
-  if (bar.hidden) {
-    bar.innerHTML = `<span aria-hidden="true">⏱️</span><span class="time"></span><button type="button" data-rest="-15">−15</button><button type="button" data-rest="15">+15</button><button type="button" data-rest="skip">Saltar</button>`;
+  const mode = restEnd ? "run" : restDone ? "done" : "";
+  if (!mode) { bar.hidden = true; bar.dataset.mode = ""; document.body.classList.remove("has-rest"); return; }
+  if (bar.dataset.mode !== mode) {
+    bar.dataset.mode = mode;
+    bar.classList.toggle("done", mode === "done");
+    bar.innerHTML = `<div class="rest-main"><span class="time"></span><span class="next"></span></div>` + (mode === "run"
+      ? `<button type="button" data-rest="-15" aria-label="Quitar 15 segundos">−15</button><button type="button" data-rest="15" aria-label="Añadir 15 segundos">+15</button><button type="button" data-rest="skip">Saltar</button>`
+      : `<button type="button" data-rest="go">Ir</button><button type="button" data-rest="ok" aria-label="Cerrar aviso">✕</button>`);
+    bar.setAttribute("role", mode === "done" ? "alert" : "status");
     bar.hidden = false;
     document.body.classList.add("has-rest");
   }
-  bar.querySelector(".time").textContent = fmtMin(left);
+  const nx = nextUp();
+  bar.querySelector(".time").textContent = mode === "run" ? fmtMin(Math.ceil((restEnd - Date.now()) / 1000)) : "✅ Descanso terminado";
+  bar.querySelector(".next").textContent = nx ? `${mode === "run" ? "Siguiente" : "Te toca"}: ${nx.name} · serie ${nx.set} de ${nx.of}` : "Todas las series hechas";
 }
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
-  if (restEnd) tickRest();
+  if (restEnd || restDone) tickRest();
   else if (iso(new Date()) !== today) location.reload(); // ha cambiado el día con la app abierta
 });
 document.getElementById("restBar").addEventListener("click", (ev) => {
   const b = ev.target.closest("button[data-rest]");
   if (!b) return;
-  if (b.dataset.rest === "skip") { restEnd = 0; tickRest(); return; }
-  restEnd += Number(b.dataset.rest) * 1000;
+  const a = b.dataset.rest;
+  if (a === "go") {
+    const nx = nextUp();
+    trainDate = restDate || trainDate;
+    currentTab = "entreno";
+    renderAll();
+    const card = nx && document.querySelector(`.card.ex[data-ex="${nx.id}"]`);
+    if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  if (a === "skip" || a === "go" || a === "ok") { restEnd = 0; restDone = false; }
+  else restEnd = Math.max(Date.now() + 1000, restEnd + Number(a) * 1000);
+  saveRest();
   tickRest();
 });
+// Al abrir la app: retoma el descanso guardado (o avisa si terminó mientras estaba cerrada, hasta 15 min después)
+function restoreRest() {
+  try {
+    const r = JSON.parse(localStorage.getItem(REST_KEY) || "null");
+    if (!r || !Number.isFinite(r.end) || typeof r.date !== "string" || Date.now() - r.end > 15 * 60e3) { localStorage.removeItem(REST_KEY); return; }
+    restDate = r.date;
+    if (r.end > Date.now() && !r.done) { restEnd = r.end; restTimer = setInterval(tickRest, 500); }
+    else restDone = true;
+    tickRest();
+  } catch (e) { /* datos de descanso dañados: se ignoran */ }
+}
 
 function renderTraining() {
   if (!trainDate) trainDate = today;
@@ -3279,6 +3335,7 @@ function exerciseCard(e, log) {
   const n = (log && log.cnt[e.id]) || Math.max(e.sets, saved.length);
   const card = document.createElement("div");
   card.className = "card ex";
+  card.dataset.ex = e.id;
   const rows = Array.from({ length: n }, (_, i) => {
     const x = saved[i] || {};
     const prev = last && last.sets[i];
@@ -3378,7 +3435,7 @@ function renderTrainFinish(r) {
     box.querySelector("button").addEventListener("click", () => {
       log.end = Date.now();
       if (!log.start) log.start = log.end;
-      restEnd = 0; tickRest();
+      restEnd = 0; restDone = false; saveRest(); tickRest();
       saveState();
       const s2 = logStats(trainDate);
       toast(`✅ ${ROUTINES[r].name} terminado: ${s2.sets} series${s2.prs ? ` y ${s2.prs} ${s2.prs === 1 ? "récord" : "récords"}` : ""}`);
@@ -3522,6 +3579,7 @@ loadState();
 applyTheme();
 document.getElementById("topSub").textContent = longDate(today);
 renderAll();
+restoreRest();
 
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
