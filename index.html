@@ -422,8 +422,8 @@
   details.tip-d[open] summary::after { content: ""; }
   .badge.done { background: var(--primary); color: var(--on-primary); margin-left: 6px; }
   .meal-state { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
-  .meal-state .btn { flex: 1; min-width: 140px; }
-  .meal-state .small { flex: 1 1 100%; }
+  .meal-state .btn { flex: 1 1 0; min-width: 0; padding-inline: 8px; }
+  .meal-state span.small { flex: 1 1 100%; }
   .skip-btn { width: 100%; margin-top: 8px; color: var(--muted); font-weight: 600; }
   .sheet-body .skip-btn { margin: 0 0 10px; }
   .meal.skipped { opacity: 0.85; border-style: dashed; }
@@ -442,6 +442,13 @@
   details.recipe[open] summary::after { content: " ▴"; }
   details.recipe p { font-size: 0.97rem; line-height: 1.6; margin: 4px 0 8px; }
   details.recipe ul { margin: 6px 0 4px; padding-left: 18px; font-size: 0.93rem; line-height: 1.6; color: var(--text); }
+  details.swap-d { margin-top: 12px; background: var(--surface-2); border-radius: 14px; padding: 0 12px; }
+  details.swap-d summary { cursor: pointer; font-weight: 700; font-size: 0.93rem; color: var(--primary-ink); padding: 11px 0; list-style: none; }
+  details.swap-d summary::-webkit-details-marker { display: none; }
+  details.swap-d[open] { padding-bottom: 12px; }
+  .swap-row { display: grid; grid-template-columns: 82px 1fr; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+  .swap-row select { min-width: 0; width: 100%; }
+  details.swap-d .swap-reset { width: 100%; margin-top: 10px; }
   .exclude-box { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--border); }
   .exclude-box .btn { width: 100%; }
   .exclude-box .confirm { background: var(--accent-soft); border-radius: 12px; padding: 12px; }
@@ -1020,6 +1027,36 @@ function scaledMeal(meal, f) {
   return Object.assign({}, meal, calcIngredients(i), { i, cost: dishCost(i) });
 }
 
+// ---------- Personalizar platos: cambiar un ingrediente por otro del mismo tipo ----------
+// Proteína: misma proteína; hidrato y fruta: mismos hidratos; verdura: mismos gramos. Nunca por encima del tope FODMAP (lim).
+const SWAP_GROUPS = {
+  prot: { label: "Proteína", by: "p", keys: ["pollo", "pavo", "lomo", "ternera", "solomillo", "conejo", "merluza", "bacalao", "dorada", "salmon", "gambas", "sepia", "atun", "caballa", "sardinas", "tofu"] },
+  carb: { label: "Hidrato", by: "c", keys: ["arroz", "pasta", "quinoa", "polenta", "patata", "boniato", "panespelta"] },
+  veg: { label: "Verdura", by: "g", keys: ["calabacin", "berenjena", "zanahoria", "judias", "pimiento", "pimientorojo", "espinacas", "tomate", "pepino", "lechuga", "calabaza", "brocoli", "chirivia", "canonigos"] },
+  fruit: { label: "Fruta", by: "c", keys: ["platano", "kiwi", "pina", "naranja", "mandarina", "fresas", "arandanos"] }
+};
+const swapGroupOf = (k) => Object.keys(SWAP_GROUPS).find(g => SWAP_GROUPS[g].keys.includes(k));
+function swapAmount(from, to, a) {
+  const by = SWAP_GROUPS[swapGroupOf(from)].by, F = FOODS[from], T = FOODS[to];
+  let q = by === "g" || !T[by] ? a : a * F[by] / T[by];
+  if (T.lim) q = Math.min(q, T.lim);
+  return roundAmount(to, q);
+}
+const swapCache = new Map();
+function withSwaps(meal, sw) {
+  if (!meal || !sw || !Object.keys(sw).length) return meal;
+  const key = meal.name + JSON.stringify(sw);
+  if (!swapCache.has(key)) {
+    const i = meal.i.map(([k, a]) => sw[k] && swapGroupOf(k) ? [sw[k], swapAmount(k, sw[k], a)] : [k, a]);
+    const m = Object.assign({}, meal, calcIngredients(i), { i, cost: dishCost(i), pricey: isPricey(i), swapped: true });
+    ["fx", "pr", "cb"].forEach(g => { m[g] = calcIngredients(i.filter(([k]) => foodGroup(k, i) === g)); });
+    swapCache.set(key, m);
+  }
+  return swapCache.get(key);
+}
+// Plato del día con los cambios de ingredientes que hayas hecho (solo si es el plato elegido en esa comida)
+const mealOf = (slot, sel, idx = sel[slot]) => idx >= 0 ? withSwaps(getMealsForSlot(slot, sel)[idx], idx === sel[slot] && sel.swap && sel.swap[slot]) : undefined;
+
 const SLOTS = ["desayuno", "comida", "merienda", "cena"];
 const SLOT_LABELS = { desayuno: "Desayuno", comida: "Comida", merienda: "Merienda", cena: "Cena" };
 const ROLE_LABELS = { pre: "Pre-entreno", post: "Post-entreno" };
@@ -1242,6 +1279,18 @@ function normalizeState(s) {
   out.intake = s.intake || {};
   out.adherence = s.adherence || {};
   out.training = cleanTraining(s.training);
+  Object.values(out.selections).forEach(sel => {
+    if (!sel || typeof sel !== "object" || !sel.swap) return;
+    const raw = sel.swap; sel.swap = {};
+    SLOTS.forEach(sl => {
+      const o = raw && typeof raw === "object" && raw[sl];
+      if (!o || typeof o !== "object") return;
+      const c = {};
+      Object.entries(o).forEach(([f, t]) => { if (f !== t && swapGroupOf(f) && swapGroupOf(f) === swapGroupOf(t)) c[f] = t; });
+      if (Object.keys(c).length) sel.swap[sl] = c;
+    });
+    if (!Object.keys(sel.swap).length) delete sel.swap;
+  });
   out.v = 4;
   return out;
 }
@@ -1259,7 +1308,11 @@ function cleanTraining(t) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !l || typeof l !== "object") return;
     const log = { r: Object.hasOwn(ROUTINES, l.r) ? l.r : null, ex: {}, checks: {}, cnt: {}, alt: {}, start: num(l.start), end: num(l.end), min: num(l.min) };
     const ids = (o) => Object.entries(o && typeof o === "object" ? o : {}).filter(([k]) => /^[a-z0-9-]+$/.test(k));
-    ids(l.ex).forEach(([k, arr]) => { if (Array.isArray(arr)) log.ex[k] = arr.map(x => x && typeof x === "object" ? { kg: num(x.kg), reps: num(x.reps) === null ? null : Math.round(x.reps), done: x.done === true && num(x.kg) !== null && num(x.reps) !== null } : null); });
+    ids(l.ex).forEach(([k, arr]) => { if (Array.isArray(arr)) log.ex[k] = arr.map(x => {
+      if (!x || typeof x !== "object") return null;
+      const kg = num(x.kg) !== null && x.kg <= 500 ? x.kg : null, reps = num(x.reps) !== null && x.reps <= 100 ? Math.round(x.reps) : null;
+      return { kg, reps, done: x.done === true && kg !== null && reps !== null };
+    }); });
     ids(l.checks).forEach(([k, v]) => { log.checks[k] = v === true; });
     ids(l.alt).forEach(([k, v]) => { log.alt[k] = v === true; });
     ids(l.cnt).forEach(([k, v]) => { if (Number.isInteger(v) && v > 0 && v < 20) log.cnt[k] = v; });
@@ -1335,7 +1388,7 @@ function getMealsForSlot(slot, day) {
 // Al cambiar el momento del entreno o el tipo de día, vacía solo las comidas cuyo tipo (pre/post/normal) ha cambiado
 const poolsOf = (sel) => Object.fromEntries(SLOTS.map(s => [s, getMealsForSlot(s, sel)]));
 function resetChangedSlots(sel, before) {
-  SLOTS.forEach(s => { if (getMealsForSlot(s, sel) !== before[s] && sel[s] !== SKIP) { sel[s] = -1; if (sel.done) delete sel.done[s]; } });
+  SLOTS.forEach(s => { if (getMealsForSlot(s, sel) !== before[s] && sel[s] !== SKIP) { sel[s] = -1; if (sel.done) delete sel.done[s]; if (sel.swap) delete sel.swap[s]; } });
 }
 
 const excludeKey = (slot, meal) => slot + "|" + titleOf(meal);
@@ -1364,7 +1417,7 @@ function dayScale(sel, override) {
   const K = { fx: extra.kcal, pr: 0, cb: 0 }, P = { fx: extra.p, pr: 0, cb: 0 };
   SLOTS.forEach(s => {
     const list = getMealsForSlot(s, sel);
-    const m = pick[s] >= 0 ? list[pick[s]] : pick[s] === SKIP ? null : poolAverage(list);
+    const m = pick[s] >= 0 ? mealOf(s, sel, pick[s]) : pick[s] === SKIP ? null : poolAverage(list);
     if (m) ["fx", "pr", "cb"].forEach(g => { K[g] += m[g].kcal; P[g] += m[g].p; });
   });
   const f = solveScale(K, P, T);
@@ -1402,7 +1455,7 @@ function slotScale(sel, override = {}) {
   const K = { fx: extra.kcal, pr: 0, cb: 0 }, P = { fx: extra.p, pr: 0, cb: 0 };
   SLOTS.forEach(sl => {
     const list = getMealsForSlot(sl, sel);
-    const m = pick[sl] >= 0 ? list[pick[sl]] : pick[sl] === SKIP ? null : poolAverage(list);
+    const m = pick[sl] >= 0 ? mealOf(sl, sel, pick[sl]) : pick[sl] === SKIP ? null : poolAverage(list);
     if (!m) return;
     K.fx += m.fx.kcal; P.fx += m.fx.p;
     if (frozen[sl]) { K.fx += m.pr.kcal * frozen[sl].p + m.cb.kcal * frozen[sl].c; P.fx += m.pr.p * frozen[sl].p + m.cb.p * frozen[sl].c; }
@@ -1421,7 +1474,7 @@ function slotScale(sel, override = {}) {
 
 function dayCost(sel) {
   const fm = slotScale(sel);
-  return SLOTS.reduce((a, s) => a + (sel[s] >= 0 ? scaledMeal(getMealsForSlot(s, sel)[sel[s]], fm[s]).cost : 0), 0) + (EXTRAS[sel.extra] || EXTRAS[0]).cost;
+  return SLOTS.reduce((a, s) => a + (sel[s] >= 0 ? scaledMeal(mealOf(s, sel), fm[s]).cost : 0), 0) + (EXTRAS[sel.extra] || EXTRAS[0]).cost;
 }
 
 function dayTotals(sel, override) {
@@ -1429,7 +1482,7 @@ function dayTotals(sel, override) {
   const add = (m) => { if (m) Object.keys(t).forEach(k => { t[k] += m[k] || 0; }); };
   const pick = Object.assign({}, sel, override);
   const fm = slotScale(sel, override);
-  SLOTS.forEach(slot => { if (pick[slot] >= 0) add(scaledMeal(getMealsForSlot(slot, sel)[pick[slot]], fm[slot])); });
+  SLOTS.forEach(slot => { if (pick[slot] >= 0) add(scaledMeal(mealOf(slot, sel, pick[slot]), fm[slot])); });
   add(EXTRAS[pick.extra] || EXTRAS[0]);
   return t;
 }
@@ -1437,7 +1490,7 @@ const KIWI_DAY = 150;
 const kiwiIn = (ing) => ing.reduce((a, [k, g]) => a + (k === "kiwi" ? g : 0), 0);
 function dayKiwi(sel) {
   const fm = slotScale(sel);
-  return Math.round(SLOTS.reduce((a, s) => a + (sel[s] >= 0 ? kiwiIn(scaledMeal(getMealsForSlot(s, sel)[sel[s]], fm[s]).i) : 0), 0) + kiwiIn((EXTRAS[sel.extra] || EXTRAS[0]).i));
+  return Math.round(SLOTS.reduce((a, s) => a + (sel[s] >= 0 ? kiwiIn(scaledMeal(mealOf(s, sel), fm[s]).i) : 0), 0) + kiwiIn((EXTRAS[sel.extra] || EXTRAS[0]).i));
 }
 function kiwiHint(sel) {
   const kiwiExtra = EXTRAS.findIndex(e => e.i.length === 1 && e.i[0][0] === "kiwi");
@@ -1613,7 +1666,7 @@ const shortName = (k) => FOODS[k].n.replace(/ \(.*\)/, "").toLowerCase();
 const ingredientSummary = (ing) => ing.map(([k, a]) => FOODS[k].unit ? `${a} ${a === 1 ? "huevo" : "huevos"}` : `${a}${k === "leche" ? "ml" : "g"} ${shortName(k)}`).join(" + ");
 
 function mealCard(slot, sel, role, f = 1) {
-  const base = getMealsForSlot(slot, sel)[sel[slot]];
+  const base = mealOf(slot, sel);
   const meal = base && scaledMeal(base, f);
   const card = document.createElement("div");
   card.className = "card meal";
@@ -1641,13 +1694,14 @@ function mealCard(slot, sel, role, f = 1) {
   const excluded = isExcluded(slot, meal);
   card.innerHTML = top + `
     <div class="meal-title">${excluded ? "🚫 " : ""}${esc(titleOf(meal))}</div>
-    <div class="meal-desc">${ingList(f === 1 ? descOf(meal) : ingredientSummary(meal.i))}</div>
+    <div class="meal-desc">${ingList(f === 1 && !meal.swapped ? descOf(meal) : ingredientSummary(meal.i))}</div>
     ${slot === "desayuno" && state.profile.levo && state.profile.thyroid !== "no" ? '<div class="tip">💊 Levotiroxina en ayunas, solo con agua, 30–60 min antes de desayunar.</div>' : ""}
     <div class="chips">${macroChips(meal)}<span class="chip">💶 ≈ ${eur(meal.cost)}</span>${base.pricey ? '<span class="chip warn">caro</span>' : ""}${meal.raw && state.prefs.suave ? '<span class="chip">🥗 lleva crudo</span>' : ""}</div>
     ${guideChip ? `<div class="chips">${guideChip}</div>` : ""}
+    ${!done ? swapPanel(slot, sel) : ""}
     ${isPastOrToday(currentDate) ? `<div class="meal-state">${done
       ? '<span class="small muted">🔒 Hecha: sus cantidades ya no cambian.</span><button type="button" class="btn small ghost unlock">Desmarcar</button>'
-      : '<button type="button" class="btn small soft mark-done">✓ La he comido</button>'}<button type="button" class="btn small ghost not-done">🚫 ${done ? "No la hice" : "No la voy a hacer"}</button></div>` : ""}
+      : '<button type="button" class="btn small soft mark-done">✓ La he comido</button>'}<button type="button" class="btn small ghost not-done">🚫 ${done ? "No la hice" : "No la haré"}</button></div>` : ""}
     <details class="recipe"><summary>👩‍🍳 Receta e ingredientes</summary>
       <p>${esc(PREP[titleOf(meal)] || "")}</p>
       <ul>${ingredientList(meal.i)}</ul>
@@ -1666,7 +1720,41 @@ function mealCard(slot, sel, role, f = 1) {
   const notDone = card.querySelector(".not-done");
   if (notDone) notDone.addEventListener("click", () => choose(slot, SKIP));
   renderExcludeBox(card.querySelector(".exclude-box"), slot, meal);
+  const swapBox = card.querySelector(".swap-d");
+  if (swapBox) {
+    swapBox.open = openSwap === slot;
+    swapBox.addEventListener("toggle", () => { if (swapBox.open) openSwap = slot; else if (openSwap === slot) openSwap = null; });
+    swapBox.querySelectorAll("select[data-k]").forEach(s => s.addEventListener("change", () => {
+      const cur = Object.assign({}, sel.swap && sel.swap[slot]);
+      if (s.value === s.dataset.k) delete cur[s.dataset.k]; else cur[s.dataset.k] = s.value;
+      sel.swap = Object.assign({}, sel.swap, { [slot]: cur });
+      if (!Object.keys(cur).length) delete sel.swap[slot];
+      saveState();
+      renderAll();
+      const g = SWAP_GROUPS[swapGroupOf(s.dataset.k)];
+      toast(`Cantidad recalculada: ${g.by === "p" ? "misma proteína" : g.by === "c" ? "mismos hidratos" : "mismo peso"}. El día se reajusta solo.`);
+    }));
+    const reset = swapBox.querySelector(".swap-reset");
+    if (reset) reset.addEventListener("click", () => { delete sel.swap[slot]; saveState(); renderAll(); });
+  }
   return card;
+}
+
+let openSwap = null; // comida con el panel de ingredientes abierto (se mantiene al redibujar)
+function swapPanel(slot, sel) {
+  const base = getMealsForSlot(slot, sel)[sel[slot]];
+  const sw = (sel.swap && sel.swap[slot]) || {};
+  const rows = base.i.filter(([k]) => swapGroupOf(k)).map(([k]) => {
+    const g = SWAP_GROUPS[swapGroupOf(k)], cur = sw[k] || k;
+    const inDish = base.i.map(([x]) => sw[x] || x);
+    const opts = g.keys.filter(x => x === k || x === cur || !inDish.includes(x));
+    return `<label class="swap-row"><span>${g.label}</span><select data-k="${k}" aria-label="${g.label}: ${esc(shortName(k))}">${opts.map(x => `<option value="${x}"${x === cur ? " selected" : ""}>${esc(shortName(x))}${x === k ? " (original)" : ""}</option>`).join("")}</select></label>`;
+  });
+  if (!rows.length) return "";
+  const n = Object.keys(sw).length;
+  return `<details class="swap-d"><summary>✏️ Cambiar ingredientes${n ? ` · ${n} cambio${n > 1 ? "s" : ""}` : ""}</summary>
+    <div class="small muted">Elige otro alimento del mismo tipo: la cantidad se recalcula sola (misma proteína o mismos hidratos, sin pasar de la ración baja en FODMAP).</div>
+    ${rows.join("")}${n ? '<button type="button" class="btn small ghost swap-reset">Volver al plato original</button>' : ""}</details>`;
 }
 
 // Botón para descartar un plato, con confirmación para evitar pulsarlo sin querer
@@ -1842,6 +1930,7 @@ function choose(slot, idx) {
   const autoDone = isPastOrToday(currentDate) && idx !== -1 ? earlierSlots(sel, slot) : [];
   if (autoDone.length) { const cur = slotScale(sel); sel.done = Object.assign({}, sel.done); autoDone.forEach(s => { sel.done[s] = cur[s]; }); }
   if (slot !== "extra" && sel.done) delete sel.done[slot]; // la comida que cambias vuelve a estar pendiente
+  if (slot !== "extra" && sel.swap) delete sel.swap[slot];
   if (slot === "extra") sel.extra = idx; else sel[slot] = idx;
   if (idx === -1 && sel.done) delete sel.done[slot];
   saveState();
@@ -1849,7 +1938,7 @@ function choose(slot, idx) {
   renderAll();
   if (!computePlan()) return;
   const after = dayTotals(sel);
-  const dish = slot === "extra" ? EXTRAS[idx] : idx >= 0 ? scaledMeal(getMealsForSlot(slot, sel)[idx], slotScale(sel)[slot]) : null;
+  const dish = slot === "extra" ? EXTRAS[idx] : idx >= 0 ? scaledMeal(mealOf(slot, sel, idx), slotScale(sel)[slot]) : null;
   const sign = (v) => `${v >= 0 ? "+" : "−"}${Math.abs(v)}`;
   const names = (list) => list.map(x => SLOT_LABELS[x].toLowerCase()).join(" y ");
   const doneNote = autoDone.length ? ` ${names(autoDone)[0].toUpperCase() + names(autoDone).slice(1)} ${autoDone.length === 1 ? "queda como hecha" : "quedan como hechas"} y no cambian.` : "";
@@ -1871,7 +1960,7 @@ function generateValidCombos(day) {
   const cacheKey = day.type + "|" + SLOTS.map(s => roles[s]).join(",") + "|" + JSON.stringify(T) + "|" + state.prefs.budget + "|" + skip.join(",") + "|" + JSON.stringify(fixed);
   if (combosCache[cacheKey]) return combosCache[cacheKey];
   // Por plato: parte fija (FODMAP, huevos, queso, jamón), parte proteica y parte de hidratos/grasas
-  const lists = SLOTS.map(slot => skip.includes(slot) ? [{ idx: SKIP, meal: NO_MEAL }] : fixed[slot] !== undefined ? [{ idx: fixed[slot], meal: getMealsForSlot(slot, day)[fixed[slot]] }] : getMealsForSlot(slot, day).map((meal, idx) => ({ idx, meal }))
+  const lists = SLOTS.map(slot => skip.includes(slot) ? [{ idx: SKIP, meal: NO_MEAL }] : fixed[slot] !== undefined ? [{ idx: fixed[slot], meal: mealOf(slot, day, fixed[slot]) }] : getMealsForSlot(slot, day).map((meal, idx) => ({ idx, meal }))
     .filter(o => !isExcluded(slot, o.meal) && !(state.prefs.budget && o.meal.pricey)));
   const [d, c, m, n] = lists;
   const scaled = T.scale[0] !== T.scale[1];
@@ -2041,10 +2130,12 @@ document.getElementById("autofillDayBtn").addEventListener("click", () => {
   const cmb = pickCombo({ ...sel, skip: skippedSlots(sel), fixed }, usage, prev, mulberry32(Date.now() % 100000));
   if (!cmb) { alert(skippedSlots(sel).length ? "Sin esa comida no hay combinaciones que lleguen a tus macros. Prueba a elegir los platos a mano o añade un batido." : "No hay combinaciones válidas para este tipo de día."); return; }
   const custom = sel.custom, done = sel.done, extraAt = sel.extraAt;
+  const swap = sel.swap && Object.fromEntries(Object.entries(sel.swap).filter(([s]) => fixed[s] !== undefined));
   applyCombo(currentDate, sel, cmb);
   if (custom) state.selections[currentDate].custom = true;
   if (done) state.selections[currentDate].done = done;
   if (extraAt) state.selections[currentDate].extraAt = extraAt;
+  if (swap && Object.keys(swap).length) state.selections[currentDate].swap = swap;
   saveState();
   renderAll();
 });
@@ -2097,7 +2188,7 @@ function buildShopping() {
     if (!isDayFilled(key)) { missing++; continue; }
     const add = (ing) => ing.forEach(([k, a]) => { totals[k] = (totals[k] || 0) + a; });
     SLOTS.forEach(slot => {
-      const meal = sel[slot] >= 0 && getMealsForSlot(slot, sel)[sel[slot]];
+      const meal = sel[slot] >= 0 && mealOf(slot, sel);
       if (meal) add(scaledIngredients(meal, slotScale(sel)[slot]));
     });
     add((EXTRAS[sel.extra] || EXTRAS[0]).i);
@@ -2164,7 +2255,7 @@ function renderTuppers() {
     if (!sel) continue;
     const fm = slotScale(sel);
     TUPPER_SLOTS.forEach(sl => {
-      const base = sel[sl] >= 0 && getMealsForSlot(sl, sel)[sel[sl]];
+      const base = sel[sl] >= 0 && mealOf(sl, sel);
       if (!base) return;
       const meal = scaledMeal(base, fm[sl]);
       const d = dishes[titleOf(base)] = dishes[titleOf(base)] || { list: [], tot: {} };
@@ -3109,7 +3200,11 @@ function tickRest() {
   }
   bar.querySelector(".time").textContent = fmtMin(left);
 }
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && restEnd) tickRest(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  if (restEnd) tickRest();
+  else if (iso(new Date()) !== today) location.reload(); // ha cambiado el día con la app abierta
+});
 document.getElementById("restBar").addEventListener("click", (ev) => {
   const b = ev.target.closest("button[data-rest]");
   if (!b) return;
@@ -3164,6 +3259,17 @@ function checkCard(e, log) {
   return card;
 }
 
+function setIssue(e, f, v) {
+  if (f === "reps") {
+    if (v > 100) return { err: `${v} repeticiones no es una serie válida: revisa la cifra.` };
+    return v > Math.max(e.reps[1] * 2, 30) ? { warn: `${v} repeticiones es mucho más que tu rango (${e.reps[0]}–${e.reps[1]}).` } : null;
+  }
+  if (v > 500) return { err: `${fmtKg(v)} kg no es un peso posible: revisa la cifra.` };
+  const recent = exHistory(e.id, trainDate).slice(0, 3).flatMap(h => h.sets.map(x => x.kg));
+  const ref = recent.length ? Math.max(...recent) : e.kg;
+  return v > (ref ? Math.max(ref * 1.5, ref + 20) : 200) ? { warn: `${fmtKg(v)} kg es mucho más de lo habitual${ref ? ` (sueles mover ${fmtKg(ref)} kg)` : ""}.` } : null;
+}
+
 function exerciseCard(e, log) {
   const sug = suggestion(e, trainDate);
   const hist = exHistory(e.id, trainDate);
@@ -3197,6 +3303,20 @@ function exerciseCard(e, log) {
     <button type="button" class="linkbtn info">📈 Técnica, récords y progreso${hist.length && best && !e.warm ? ` · 1RM est. ${fmtKg(Math.round(best * 2) / 2)} kg` : ""}</button>`;
   card.querySelectorAll(".info, .ex-thumb").forEach(b => b.addEventListener("click", () => openExerciseSheet(e.id)));
 
+  // Imposible → no se guarda; fuera de lo tuyo → pide confirmación (por si de verdad lo has hecho)
+  const okValue = (inp) => {
+    const f = inp.dataset.f, v = parseNum(inp.value);
+    if (v === null || inp.dataset.ok === String(v)) return true;
+    const issue = setIssue(e, f, f === "reps" ? Math.round(v) : v);
+    if (issue && (issue.err || !confirm(`${issue.warn}\n\n¿Es correcto? Pulsa Aceptar para guardarlo igualmente.`))) {
+      if (issue.err) toast(issue.err);
+      inp.value = inp.defaultValue;
+      inp.focus();
+      return false;
+    }
+    inp.dataset.ok = String(v);
+    return true;
+  };
   const write = (i, patch) => {
     const l = trainLog(trainDate, true);
     const arr = l.ex[e.id] = l.ex[e.id] || [];
@@ -3206,12 +3326,14 @@ function exerciseCard(e, log) {
   card.querySelectorAll(".set-row[data-i]").forEach(row => {
     const i = Number(row.dataset.i);
     row.querySelectorAll("input").forEach(inp => inp.addEventListener("change", () => {
+      if (!okValue(inp)) return;
       const v = parseNum(inp.value);
       write(i, { [inp.dataset.f]: inp.dataset.f === "reps" && v !== null ? Math.round(v) : v });
     }));
     row.querySelector(".tick").addEventListener("click", () => {
       const cur = ((trainLog(trainDate, false) || {}).ex || {})[e.id] || [];
       if (cur[i] && cur[i].done) { write(i, { done: false }); renderTraining(); return; }
+      if (![...row.querySelectorAll("input")].every(okValue)) return;
       const kg = parseNum(row.querySelector('[data-f="kg"]').value);
       const repsIn = row.querySelector('[data-f="reps"]');
       const reps = parseNum(repsIn.value) !== null ? Math.round(parseNum(repsIn.value)) : last && last.sets[i] ? last.sets[i].reps : null;
